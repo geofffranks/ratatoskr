@@ -20,7 +20,10 @@ mod common;
 // enough not to slow the test suite down (total should finish in
 // under ~1s with parallel dispatch).
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use mcp_client::{
@@ -49,7 +52,9 @@ use tokio_util::sync::CancellationToken;
 //     aborting the whole parallel call.
 
 #[derive(Clone)]
-struct FakeSlowUpstream;
+struct FakeSlowUpstream {
+    call_count: Arc<AtomicUsize>,
+}
 
 impl ServerHandler for FakeSlowUpstream {
     fn get_info(&self) -> ServerInfo {
@@ -102,6 +107,7 @@ impl ServerHandler for FakeSlowUpstream {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.call_count.fetch_add(1, Ordering::SeqCst);
         match request.name.as_ref() {
             "slow_echo" => {
                 let message = request
@@ -163,6 +169,7 @@ impl ClientHandler for PlainDownstreamClient {
 
 struct Harness {
     _upstream_handle: Arc<UpstreamHandle>,
+    fake_call_count: Arc<AtomicUsize>,
     downstream_url: String,
     ct: CancellationToken,
     server_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -174,9 +181,17 @@ async fn start_harness() -> Harness {
     let broker: SharedSamplingBroker = Arc::new(SamplingBroker::new());
     let upstreams = Arc::new(UpstreamManager::new());
 
-    let (upstream_handle, fake_upstream_task) =
-        common::spawn_fake_upstream("fake-slow", "fake_slow", FakeSlowUpstream, &bus, &broker)
-            .await;
+    let fake_call_count = Arc::new(AtomicUsize::new(0));
+    let (upstream_handle, fake_upstream_task) = common::spawn_fake_upstream(
+        "fake-slow",
+        "fake_slow",
+        FakeSlowUpstream {
+            call_count: fake_call_count.clone(),
+        },
+        &bus,
+        &broker,
+    )
+    .await;
     upstreams.register(upstream_handle.clone()).await;
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -209,6 +224,7 @@ async fn start_harness() -> Harness {
 
     Harness {
         _upstream_handle: upstream_handle,
+        fake_call_count,
         downstream_url,
         ct,
         server_handle,
@@ -463,6 +479,51 @@ async fn parallel_empty_list_completes_without_upstream_contact() {
     assert!(
         elapsed < Duration::from_millis(500),
         "empty parallel call should be essentially instant; got {elapsed:?}"
+    );
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn parallel_rejects_mixed_inspection_batch_before_dispatch() {
+    // Property: one uninspected task prevents dispatch of every task in the
+    // parallel batch, including members that were already inspected.
+    let harness = start_harness().await;
+
+    let client = PlainDownstreamClient;
+    let transport =
+        rmcp::transport::StreamableHttpClientTransport::from_uri(harness.downstream_url.clone());
+    let client_service = client.serve(transport).await.expect("client connect");
+    inspect_tool(&client_service, "fake_slow", "slow_echo").await;
+
+    let script = r#"
+        local results = _gateway.parallel({
+            { server = "fake_slow", tool = "slow_echo", args = { message = "inspected" } },
+            { server = "fake_slow", tool = "fail_me", args = { reason = "uninspected" } },
+        })
+        result({ count = #results })
+    "#
+    .to_string();
+    let args = serde_json::json!({ "script": script })
+        .as_object()
+        .expect("object literal")
+        .clone();
+    let result = client_service
+        .peer()
+        .call_tool(CallToolRequestParams::new("execute").with_arguments(args))
+        .await
+        .expect("execute returns a script error at protocol level");
+
+    assert_eq!(result.is_error, Some(true));
+    let text = text_from(&result);
+    assert!(
+        text.contains("fake_slow") && text.contains("fail_me") && text.contains("tool-details"),
+        "error must identify the uninspected tool and remedy; got: {text}"
+    );
+    assert_eq!(
+        harness.fake_call_count.load(Ordering::SeqCst),
+        0,
+        "mixed inspection batch must not dispatch any upstream task"
     );
 
     harness.shutdown().await;

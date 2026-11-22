@@ -82,4 +82,24 @@ fn execute_description_reminds_agents_to_inspect_tools_first() {
             || EXECUTE_TOOL_DESCRIPTION.contains("un-inspected"),
         "description must name the failure mode when agents skip inspection"
     );
+    assert!(
+        EXECUTE_TOOL_DESCRIPTION.contains("Listing tools discovers them; it does not inspect them")
+            && EXECUTE_TOOL_DESCRIPTION.contains("luaServerName")
+            && EXECUTE_TOOL_DESCRIPTION.contains("luaToolName"),
+        "description must distinguish discovery and name tool-details parameters"
+    );
+    assert!(
+        EXECUTE_TOOL_DESCRIPTION.contains("tool-details({luaServerName=\"fake_upstream\"")
+            && EXECUTE_TOOL_DESCRIPTION
+                .contains("execute({script=\"local reply = fake_upstream.echo")
+            && EXECUTE_TOOL_DESCRIPTION
+                .contains("list-server-tools({luaServerName=\"fake_upstream\"})"),
+        "description must include a concrete discovery-to-inspection-to-execute example"
+    );
+    assert!(
+        EXECUTE_TOOL_DESCRIPTION.contains("inspect-tool-response")
+            && EXECUTE_TOOL_DESCRIPTION.contains("safe/read-only")
+            && EXECUTE_TOOL_DESCRIPTION.contains("it executes the tool"),
+        "description must warn that the optional response probe makes a real tool call"
+    );
 }
