@@ -89,6 +89,11 @@ impl ServerHandler for FakeUpstreamServer {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if message == "tool-error-probe" {
+            return Ok(CallToolResult::error(vec![Content::text(
+                "synthetic tool failure",
+            )]));
+        }
         Ok(CallToolResult::success(vec![Content::text(format!(
             "echo: {message}"
         ))]))
@@ -532,6 +537,63 @@ async fn inspect_tool_response_marks_inspection_for_execute() {
         "execute should have dispatched the tool successfully; got: {text}"
     );
 
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_error_probe_still_marks_inspection_for_execute() {
+    // Property: a returned tool-level error credits inspection, permitting a later call in the same session.
+    let harness = start_harness().await;
+    let transport =
+        rmcp::transport::StreamableHttpClientTransport::from_uri(harness.downstream_url.clone());
+    let client = PlainDownstreamClient
+        .serve(transport)
+        .await
+        .expect("client connect");
+    let arguments = serde_json::json!({
+        "luaServerName": "fake_upstream",
+        "luaToolName": "echo",
+        "arguments": { "message": "tool-error-probe" },
+    })
+    .as_object()
+    .expect("object")
+    .clone();
+    let probe = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("inspect-tool-response").with_arguments(arguments))
+        .await
+        .expect("tool-level error is a returned response, not a protocol error");
+    assert_eq!(probe.is_error, Some(true));
+    let text = probe
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .expect("error text");
+    assert_eq!(text.text, "synthetic tool failure");
+
+    let arguments = serde_json::json!({
+        "script": "local reply = fake_upstream.echo({message='after-error-probe'}); result(reply)",
+    })
+    .as_object()
+    .expect("object")
+    .clone();
+    let result = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("execute").with_arguments(arguments))
+        .await
+        .expect("execute response");
+    assert_eq!(
+        result.is_error,
+        Some(false),
+        "probe must credit inspection: {:?}",
+        result.content
+    );
+    let text = result
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .expect("execute text");
+    assert_eq!(text.text, "echo: after-error-probe");
     harness.shutdown().await;
 }
 
