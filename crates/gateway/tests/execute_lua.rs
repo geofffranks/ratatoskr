@@ -22,7 +22,10 @@ mod common;
 //   3. A script that executes cleanly but forgets `result(...)` is
 //      reported as an is_error CallToolResult carrying a clear message.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use mcp_client::{
     SamplingBroker, SharedSamplingBroker, UpstreamEventBus, UpstreamHandle, UpstreamManager,
@@ -42,7 +45,9 @@ use tokio_util::sync::CancellationToken;
 // -------- Fake upstream MCP server --------
 
 #[derive(Clone)]
-struct FakeUpstreamServer;
+struct FakeUpstreamServer {
+    call_count: Arc<AtomicUsize>,
+}
 
 impl ServerHandler for FakeUpstreamServer {
     fn get_info(&self) -> ServerInfo {
@@ -76,6 +81,7 @@ impl ServerHandler for FakeUpstreamServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        self.call_count.fetch_add(1, Ordering::SeqCst);
         if request.name.as_ref() != "echo" {
             return Err(ErrorData::invalid_params(
                 format!("unknown tool: {}", request.name),
@@ -118,6 +124,7 @@ impl ClientHandler for PlainDownstreamClient {
 
 struct Harness {
     _upstream_handle: Arc<UpstreamHandle>,
+    fake_call_count: Arc<AtomicUsize>,
     downstream_url: String,
     ct: CancellationToken,
     server_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -130,10 +137,13 @@ async fn start_harness() -> Harness {
     let upstreams = Arc::new(UpstreamManager::new());
 
     // Display name: "fake-upstream" — sanitized lua_name: "fake_upstream".
+    let fake_call_count = Arc::new(AtomicUsize::new(0));
     let (upstream_handle, fake_upstream_task) = common::spawn_fake_upstream(
         "fake-upstream",
         "fake_upstream",
-        FakeUpstreamServer,
+        FakeUpstreamServer {
+            call_count: fake_call_count.clone(),
+        },
         &bus,
         &broker,
     )
@@ -173,6 +183,7 @@ async fn start_harness() -> Harness {
 
     Harness {
         _upstream_handle: upstream_handle,
+        fake_call_count,
         downstream_url,
         ct,
         server_handle,
@@ -395,6 +406,11 @@ async fn execute_rejects_uninspected_upstream_tool_call() {
     assert!(
         text.contains("tool-details"),
         "error should point the agent at tool-details; got: {text}"
+    );
+    assert_eq!(
+        harness.fake_call_count.load(Ordering::SeqCst),
+        0,
+        "rejected uninspected call must not reach the fake upstream"
     );
 
     harness.shutdown().await;

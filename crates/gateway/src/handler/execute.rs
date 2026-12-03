@@ -44,9 +44,24 @@ via `result(value)`. Do not write `return result(value)` — `result` is a \
 side-effect that stores the value, not a return.\n\
 \n\
 Upstreams are injected as globals named by their `lua_name` (see `list-servers`); \
-each tool is a method on that global, e.g. `datadog.search_logs({query=\"...\"})`. \
-You MUST call `tool-details` for any upstream tool before invoking it in a \
-script — scripts that call un-inspected tools fail with `NotInspected`.\n\
+each tool is a method on that global, e.g. `fake_upstream.echo({message=\"hi\"})`. \
+Listing tools discovers them; it does not inspect them. In session-bound calls, \
+inspect each exact upstream server/tool pair in the current session before an \
+`execute` script invokes it. Use `tool-details` with `luaServerName` and \
+`luaToolName` to read the schema. For an illustrative fake upstream, make these \
+separate gateway tool calls (not Lua code inside execute):\n\
+\n\
+    list-servers({})\n\
+    list-server-tools({luaServerName=\"fake_upstream\"})\n\
+    tool-details({luaServerName=\"fake_upstream\", luaToolName=\"echo\"})\n\
+    execute({script=\"local reply = fake_upstream.echo({message='hi'}); result(reply)\"})\n\
+\n\
+`inspect-tool-response` also credits inspection when an upstream response is \
+returned, including a tool-level error response. Use it only for a deliberate \
+authorized safe/read-only call: it executes the tool and does not grant permission. \
+`tool-details` remains the recommended schema-reading path. Calls to un-inspected \
+tools fail with `NotInspected`. Stdio calls without a session ID retain their \
+existing unguarded behavior.\n\
 \n\
 An upstream whose `tools/list` is currently failing (e.g. transient outage, \
 sick transport) is silently skipped at session-init: its global will be `nil`, \
@@ -99,8 +114,10 @@ functions, not a keyed map):\n\
 Results come back in the same order as the input. A failing task produces \
 `{ ok = false, error = \"...\" }` rather than aborting the batch, so iterate \
 and branch on `r.ok`. Inspection still applies: every `(server, tool)` pair \
-must be inspected via `tool-details` this session, or the whole call aborts \
-with NotInspected. Use when you have N independent upstream calls and don't \
+must be inspected this session via `tool-details` or an authorized \
+`inspect-tool-response` call returning a response, or the whole batch aborts \
+before dispatch with `NotInspected`. Earlier independent script operations \
+are not rolled back. Use when you have N independent upstream calls and don't \
 want to pay N * round-trip-latency.\n\
 \n\
 - `_gateway.get_result({id})` — retrieve a previously-offloaded execution \
