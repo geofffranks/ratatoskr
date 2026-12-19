@@ -142,6 +142,15 @@ impl ResourceListCache {
     /// cache.
     pub async fn get(&self, handle: &UpstreamHandle) -> Result<ResourceListing, ServiceError> {
         let name = handle.config.name.as_str();
+
+        // An upstream that did not advertise `resources` has nothing to
+        // list. Decided per call from the live connection and never
+        // cached, so a reconnect that gains the capability is honored.
+        if handle.lacks_resources_capability() {
+            tracing::trace!(upstream = %name, "upstream has no resources capability; skipping discovery");
+            return Ok(ResourceListing::new(Vec::new(), Vec::new()));
+        }
+
         let slot = self.slot_for(name).await;
 
         let mut guard = slot.lock().await;
