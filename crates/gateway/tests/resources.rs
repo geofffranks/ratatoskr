@@ -701,6 +701,129 @@ impl ServerHandler for BrokenFixture {
     }
 }
 
+// A fake server that advertises only the tools capability and counts any
+// resource discovery requests it still receives.
+#[derive(Clone, Default)]
+struct ToolsOnlyFixture {
+    discovery_requests: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ServerHandler for ToolsOnlyFixture {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("tools-only-upstream", "0.0.1"))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        self.discovery_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(ErrorData::method_not_found::<
+            rmcp::model::ListResourcesRequestMethod,
+        >())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.discovery_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(ErrorData::method_not_found::<
+            rmcp::model::ListResourceTemplatesRequestMethod,
+        >())
+    }
+}
+
+#[tokio::test]
+async fn tools_only_upstream_receives_no_discovery_requests_and_others_still_list() {
+    // Properties: a peer that did not advertise `resources` gets zero
+    // discovery RPCs across repeated lists; a resource-capable peer
+    // still contributes resources and templates; an advertising peer
+    // that fails stays skipped without breaking the catalog.
+    let working_fixture = Fixture::default()
+        .with_resources(vec![resource("working://r", "r", None)])
+        .with_templates(vec![template("working://{id}", "t", None)]);
+    let tools_only = ToolsOnlyFixture::default();
+    let discovery_requests = tools_only.discovery_requests.clone();
+
+    let bus = Arc::new(UpstreamEventBus::new());
+    let broker: SharedSamplingBroker = Arc::new(SamplingBroker::new());
+
+    let (working_handle, working_task) = common::spawn_fake_upstream(
+        "working-upstream",
+        "working_upstream",
+        FakeResourceServer {
+            name: "working-upstream".to_string(),
+            fixture: working_fixture,
+        },
+        &bus,
+        &broker,
+    )
+    .await;
+    let (tools_handle, tools_task) = common::spawn_fake_upstream(
+        "tools-only-upstream",
+        "tools_only_upstream",
+        tools_only,
+        &bus,
+        &broker,
+    )
+    .await;
+    let (broken_handle, broken_task) = common::spawn_fake_upstream(
+        "broken-upstream",
+        "broken_upstream",
+        BrokenFixture,
+        &bus,
+        &broker,
+    )
+    .await;
+
+    let harness = start_harness_with_handles(
+        vec![working_handle, tools_handle, broken_handle],
+        vec![working_task, tools_task, broken_task],
+        bus,
+        broker,
+    )
+    .await;
+
+    let client = connect_client(&harness.downstream_url).await;
+    for _ in 0..2 {
+        let resources = client.peer().list_all_resources().await.expect("resources");
+        assert_eq!(resources.len(), 1, "got {resources:#?}");
+        assert!(
+            resources[0]
+                .raw
+                .uri
+                .starts_with("mcp-proxy://working_upstream/")
+        );
+
+        let templates = client
+            .peer()
+            .list_all_resource_templates()
+            .await
+            .expect("templates");
+        assert_eq!(templates.len(), 1, "got {templates:#?}");
+        assert!(
+            templates[0]
+                .raw
+                .uri_template
+                .starts_with("mcp-proxy://working_upstream/")
+        );
+    }
+
+    assert_eq!(
+        discovery_requests.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "tools-only peer must receive no resource discovery requests"
+    );
+
+    harness.shutdown().await;
+}
+
 // -------- Helpers --------
 
 /// Extract the text from the first content item of a `ReadResourceResult`.

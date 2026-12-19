@@ -662,6 +662,17 @@ impl UpstreamHandle {
             .and_then(|info| info.instructions.clone())
     }
 
+    /// Whether the current connection explicitly lacks the `resources`
+    /// capability. `false` when peer information is unavailable, so
+    /// unknown capability state never suppresses discovery. Read live
+    /// from the peer so it tracks reconnects.
+    pub fn lacks_resources_capability(&self) -> bool {
+        self.live
+            .peer()
+            .peer_info()
+            .is_some_and(|info| info.capabilities.resources.is_none())
+    }
+
     /// The upstream's self-advertised implementation identity (name
     /// and version) from `InitializeResult.serverInfo`. Returns
     /// `None` before the handshake completes.
